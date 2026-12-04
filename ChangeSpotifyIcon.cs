@@ -15,8 +15,6 @@ class Program {
             string iconDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpicetifyIcon");
             Directory.CreateDirectory(iconDir);
             string icoPath = Path.Combine(iconDir, "spicetify.ico");
-
-            // Write the embedded icon to a stable location (so shortcuts keep working even if this exe is deleted)
             File.WriteAllBytes(icoPath, Convert.FromBase64String(IconBase64));
 
             string[] dirs = new string[] {
@@ -26,12 +24,12 @@ class Program {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Windows\\Start Menu\\Programs"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Microsoft\\Windows\\Start Menu\\Programs"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Internet Explorer\\Quick Launch")
             };
 
             int changed = 0;
             StringBuilder log = new StringBuilder();
-
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             object shell = Activator.CreateInstance(shellType);
 
@@ -39,53 +37,54 @@ class Program {
                 try {
                     if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
 
-                    string spotifyLnk = Path.Combine(dir, "Spotify.lnk");
-                    string spicetifyLnk = Path.Combine(dir, "spicetify.lnk");
-
-                    if (File.Exists(spotifyLnk)) {
-                        UpdateIcon(shellType, shell, spotifyLnk, icoPath);
-                        string finalPath = spotifyLnk;
+                    // Pass 1: explicit Spotify.lnk / spicetify.lnk names
+                    changed += HandleNamedShortcut(shellType, shell, dir, "Spotify.lnk", "spicetify.lnk", icoPath, log);
+                    // Pass 2: any .lnk in this dir that targets Spotify.exe (catches odd names / pinned copies)
+                    foreach (string lnk in Directory.GetFiles(dir, "*.lnk", SearchOption.TopDirectoryOnly)) {
                         try {
-                            if (File.Exists(spicetifyLnk) && !string.Equals(spotifyLnk, spicetifyLnk, StringComparison.OrdinalIgnoreCase)) {
-                                UpdateIcon(shellType, shell, spicetifyLnk, icoPath);
-                                File.Delete(spotifyLnk);
-                                finalPath = spicetifyLnk;
-                                log.AppendLine("OK: " + finalPath + " (renommé/remplacé)");
-                            } else {
-                                File.Move(spotifyLnk, spicetifyLnk);
-                                finalPath = spicetifyLnk;
-                                log.AppendLine("OK: " + finalPath + " (renommé)");
+                            string name = Path.GetFileName(lnk);
+                            if (string.Equals(name, "spicetify.lnk", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (string.Equals(name, "Spotify.lnk", StringComparison.OrdinalIgnoreCase)) continue; // handled
+                            if (ShortcutTargetsSpotify(shellType, shell, lnk)) {
+                                UpdateIcon(shellType, shell, lnk, icoPath);
+                                string newPath = Path.Combine(Path.GetDirectoryName(lnk), "spicetify.lnk");
+                                if (!File.Exists(newPath)) {
+                                    try { File.Move(lnk, newPath); log.AppendLine("OK: " + newPath + " (renommé depuis " + name + ")"); changed++; }
+                                    catch (Exception rex) { log.AppendLine("OK (icône seule): " + lnk + " (" + rex.Message + ")"); changed++; }
+                                } else {
+                                    log.AppendLine("OK: " + lnk + " (icône mise à jour, cible Spotify)");
+                                    changed++;
+                                }
                             }
-                        } catch (Exception rex) {
-                            log.AppendLine("OK (icône seule, renommage impossible): " + spotifyLnk + " (" + rex.Message + ")");
-                        }
-                        changed++;
-                    }
-                    else if (File.Exists(spicetifyLnk)) {
-                        UpdateIcon(shellType, shell, spicetifyLnk, icoPath);
-                        changed++;
-                        log.AppendLine("OK: " + spicetifyLnk + " (déjà renommé, icône mise à jour)");
+                        } catch { }
                     }
                 } catch (Exception ex) {
                     log.AppendLine("ECHEC: " + dir + " (" + ex.Message + ")");
                 }
             }
 
-            // Also scan common user dirs for any Spotify.lnk (some setups use weird locations)
+            // Deep scan Quick Launch subfolders for Spotify-targeting shortcuts
             try {
-                string quickLaunch = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Internet Explorer\\Quick Launch");
-                if (Directory.Exists(quickLaunch)) {
-                    foreach (string lnk in Directory.GetFiles(quickLaunch, "*.lnk", SearchOption.AllDirectories)) {
-                        string name = Path.GetFileName(lnk);
-                        if (string.Equals(name, "Spotify.lnk", StringComparison.OrdinalIgnoreCase)) {
-                            // already handled above if in known dirs, but safe to retry
-                            try {
+                string ql = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Internet Explorer\\Quick Launch");
+                if (Directory.Exists(ql)) {
+                    foreach (string lnk in Directory.GetFiles(ql, "*.lnk", SearchOption.AllDirectories)) {
+                        try {
+                            string name = Path.GetFileName(lnk);
+                            bool nameMatch = string.Equals(name, "Spotify.lnk", StringComparison.OrdinalIgnoreCase);
+                            bool targetMatch = false;
+                            if (!nameMatch) targetMatch = ShortcutTargetsSpotify(shellType, shell, lnk);
+                            if (nameMatch || targetMatch) {
                                 UpdateIcon(shellType, shell, lnk, icoPath);
                                 string newPath = Path.Combine(Path.GetDirectoryName(lnk), "spicetify.lnk");
-                                if (!File.Exists(newPath)) { File.Move(lnk, newPath); log.AppendLine("OK: " + newPath + " (trouvé)"); changed++; }
-                                else { log.AppendLine("OK: " + newPath + " (déjà présent)"); }
-                            } catch { }
-                        }
+                                if (!string.Equals(name, "spicetify.lnk", StringComparison.OrdinalIgnoreCase)) {
+                                    if (!File.Exists(newPath)) { try { File.Move(lnk, newPath); log.AppendLine("OK: " + newPath + " (trouvé)"); changed++; } catch { changed++; log.AppendLine("OK (icône seule): " + lnk); } }
+                                    else { /* spicetify.lnk exists */ }
+                                } else {
+                                    changed++;
+                                    log.AppendLine("OK: " + lnk + " (icône mise à jour)");
+                                }
+                            }
+                        } catch { }
                     }
                 }
             } catch { }
@@ -99,10 +98,11 @@ class Program {
                 msg = "Spotify a été renommé en 'spicetify' avec l'icône personnalisée.\n\n" +
                       "Raccourcis modifiés:\n" + log.ToString() + "\n" +
                       "Icône sauvegardée dans:\n" + icoPath + "\n\n" +
-                      "Si la barre des tâches affiche encore l'ancienne icône:\n" +
-                      "1) Détache Spotify/spicetify de la barre des tâches\n" +
-                      "2) Ré-épingle depuis le raccourci 'spicetify' (Bureau ou Menu Démarrer)\n" +
-                      "3) Si besoin, redémarre l'Explorateur Windows";
+                      "IMPORTANT (barre des tâches):\n" +
+                      "Le nom/icône de la barre des tâches ne change pas tout seul si Spotify était déjà épinglé.\n" +
+                      "1) Détache l'ancienne icône Spotify de la barre des tâches\n" +
+                      "2) Ouvre le Menu Démarrer ou le Bureau et épingle le raccourci 'spicetify'\n" +
+                      "3) Si besoin, redémarre l'Explorateur Windows (Gestionnaire des tâches > Explorateur Windows > Redémarrer)\n";
                 icon = MessageBoxIcon.Information;
             } else {
                 msg = "Aucun raccourci Spotify trouvé sur ce PC.\n\n" +
@@ -116,15 +116,55 @@ class Program {
         }
     }
 
+    static int HandleNamedShortcut(Type shellType, object shell, string dir, string fromName, string toName, string icoPath, StringBuilder log) {
+        int changed = 0;
+        string from = Path.Combine(dir, fromName);
+        string to = Path.Combine(dir, toName);
+        if (File.Exists(from)) {
+            UpdateIcon(shellType, shell, from, icoPath);
+            try {
+                if (File.Exists(to) && !string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) {
+                    UpdateIcon(shellType, shell, to, icoPath);
+                    File.Delete(from);
+                    log.AppendLine("OK: " + to + " (renommé/remplacé)");
+                } else {
+                    File.Move(from, to);
+                    log.AppendLine("OK: " + to + " (renommé)");
+                }
+            } catch (Exception rex) {
+                log.AppendLine("OK (icône seule, renommage impossible): " + from + " (" + rex.Message + ")");
+            }
+            changed++;
+        } else if (File.Exists(to)) {
+            UpdateIcon(shellType, shell, to, icoPath);
+            changed++;
+            log.AppendLine("OK: " + to + " (déjà renommé, icône mise à jour)");
+        }
+        return changed;
+    }
+
+    static bool ShortcutTargetsSpotify(Type shellType, object shell, string lnk) {
+        try {
+            object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+            Type scType = shortcut.GetType();
+            object targetObj = scType.InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, null);
+            string target = (targetObj == null) ? "" : targetObj.ToString();
+            if (string.IsNullOrEmpty(target)) return false;
+            string file = Path.GetFileName(target);
+            return string.Equals(file, "Spotify.exe", StringComparison.OrdinalIgnoreCase);
+        } catch { return false; }
+    }
+
     static void UpdateIcon(Type shellType, object shell, string lnk, string icoPath) {
         object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
         Type scType = shortcut.GetType();
         scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { icoPath + ",0" });
+        // Also set description so tooltip/name metadata is consistent
+        try { scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "spicetify" }); } catch { }
         scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
     }
 
     static void RefreshIconCache() {
-        // Best-effort: notify shell + call ie4uinit if present
         SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero);
         try {
             string sys = Environment.GetFolderPath(Environment.SpecialFolder.System);
